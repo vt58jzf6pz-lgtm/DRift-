@@ -1,0 +1,802 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>M5 G90 Twilight Drift</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #07090f; color: #f3f5f8;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+
+    /* Минималистичный тёмный HUD */
+    #hud {
+      position: fixed; inset: 0; pointer-events: none;
+      display: flex; flex-direction: column; justify-content: space-between;
+      padding: 20px 24px;
+    }
+    .top-bar {
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 16px;
+    }
+    .panel {
+      background: rgba(12, 15, 23, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      backdrop-filter: blur(10px);
+      border-radius: 14px;
+      padding: 12px 16px;
+    }
+    .label {
+      font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+      color: #8f98ad; margin-bottom: 4px;
+    }
+    .score-val { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .drift-active { color: #ff5b36; text-shadow: 0 0 18px rgba(255, 91, 54, 0.45); }
+    .mult { font-size: 15px; font-weight: 600; color: #ffb24a; margin-left: 8px; }
+    .best-val { font-size: 15px; font-weight: 600; color: #c7d0e0; font-variant-numeric: tabular-nums; }
+
+    .bottom-bar {
+      display: flex; justify-content: space-between; align-items: flex-end; gap: 16px;
+    }
+    .speed-box { text-align: right; min-width: 140px; }
+    .speed-num { font-size: 40px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
+    .speed-unit { font-size: 12px; color: #8f98ad; margin-top: 4px; }
+
+    .controls-hint {
+      font-size: 12px; color: #9aa3b8; line-height: 1.5;
+    }
+    kbd {
+      background: rgba(255,255,255,0.09); border: 1px solid rgba(255,255,255,0.14);
+      border-radius: 5px; padding: 1px 6px; font-size: 11px; color: #eef2f8;
+    }
+
+    /* Кнопки для мобильного/тач-управления */
+    #touch-controls {
+      position: fixed; inset: 0; pointer-events: none;
+      display: none; justify-content: space-between; align-items: flex-end;
+      padding: 20px;
+    }
+    @media (hover: none) and (pointer: coarse) {
+      #touch-controls { display: flex; }
+      .controls-hint { display: none; }
+    }
+    .touch-group { display: flex; gap: 12px; pointer-events: auto; }
+    .t-btn {
+      width: 64px; height: 64px; border-radius: 16px;
+      background: rgba(18, 22, 33, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #fff; font-size: 20px; font-weight: 700;
+      display: flex; align-items: center; justify-content: center;
+      active: { transform: scale(0.95); }
+    }
+    .t-btn.pressed { background: rgba(255, 91, 54, 0.45); border-color: #ff5b36; }
+  </style>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.170.0/build/three.module.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="hud">
+    <div class="top-bar">
+      <div class="panel">
+        <div class="label">Дрифт-очки</div>
+        <div>
+          <span id="drift-current" class="score-val">0</span>
+          <span id="drift-mult" class="mult">x1.0</span>
+        </div>
+      </div>
+      <div class="panel" style="text-align: right;">
+        <div class="label">Рекорд</div>
+        <div id="drift-best" class="best-val">0</div>
+      </div>
+    </div>
+
+    <div class="bottom-bar">
+      <div class="panel controls-hint">
+        <div><kbd>W</kbd> <kbd>S</kbd> или <kbd>↑</kbd> <kbd>↓</kbd> — Газ / Тормоз-реверс</div>
+        <div><kbd>A</kbd> <kbd>D</kbd> или <kbd>←</kbd> <kbd>→</kbd> — Поворот</div>
+        <div><kbd>Space</kbd> — Ручник (инициация дрифта) &nbsp;|&nbsp; <kbd>R</kbd> — Сброс авто</div>
+      </div>
+      <div class="panel speed-box">
+        <div id="speed-kmh" class="speed-num">0</div>
+        <div class="speed-unit">КМ/Ч</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="touch-controls">
+    <div class="touch-group">
+      <button class="t-btn" id="btn-left">◀</button>
+      <button class="t-btn" id="btn-right">▶</button>
+    </div>
+    <div class="touch-group">
+      <button class="t-btn" id="btn-brake">HB</button>
+      <button class="t-btn" id="btn-gas">▲</button>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    // --- 1. СЦЕНА, РЕНДЕРЕР И ОКРУЖЕНИЕ СУМЕРЕК ---
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.12;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const skyColor = new THREE.Color(0x0c1222);
+    scene.background = skyColor;
+    scene.fog = new THREE.FogExp2(0x0c1222, 0.0042);
+
+    const camera = new THREE.PerspectiveCamera(56, window.innerWidth / window.innerHeight, 0.2, 450);
+
+    // Процедурная среда для реалистичных бликов на кузове и стекле без внешних HDR
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envScene = new THREE.Scene();
+    envScene.background = new THREE.Color(0x10182b);
+    const stripGeo = new THREE.PlaneGeometry(30, 3);
+    const stripMat1 = new THREE.MeshBasicMaterial({ color: 0xffe4c4, side: THREE.DoubleSide });
+    const strip1 = new THREE.Mesh(stripGeo, stripMat1);
+    strip1.position.set(0, 18, -10);
+    strip1.rotation.x = Math.PI / 2;
+    envScene.add(strip1);
+
+    const stripMat2 = new THREE.MeshBasicMaterial({ color: 0x5c8aff, side: THREE.DoubleSide });
+    const strip2 = new THREE.Mesh(stripGeo, stripMat2);
+    strip2.position.set(-15, 14, 12);
+    strip2.rotation.x = Math.PI / 2;
+    envScene.add(strip2);
+
+    const envRT = pmrem.fromScene(envScene, 0.04);
+    scene.environment = envRT.texture;
+    pmrem.dispose();
+
+    // Свет: сумеречный контровый свет + мягкий заполняющий
+    const hemiLight = new THREE.HemisphereLight(0x5875b8, 0x181a22, 0.85);
+    scene.add(hemiLight);
+
+    const dirLight = new THREE.DirectionalLight(0xffb478, 1.8);
+    dirLight.position.set(55, 70, 40);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.set(2048, 2048);
+    dirLight.shadow.camera.near = 10;
+    dirLight.shadow.camera.far = 220;
+    const d = 75;
+    dirLight.shadow.camera.left = -d;
+    dirLight.shadow.camera.right = d;
+    dirLight.shadow.camera.top = d;
+    dirLight.shadow.camera.bottom = -d;
+    dirLight.shadow.bias = -0.0005;
+    scene.add(dirLight);
+    scene.add(dirLight.target);
+
+    // --- 2. ТРАССА И АСФАЛЬТ С ОТРАЖЕНИЯМИ ---
+    function createAsphaltTexture() {
+      const canvas = document.createElement('canvas');
+      canvas.width = 512;
+      canvas.height = 512;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#181b22';
+      ctx.fillRect(0, 0, 512, 512);
+
+      // Зернистость асфальта
+      for (let i = 0; i < 16000; i++) {
+        const x = Math.random() * 512;
+        const y = Math.random() * 512;
+        const v = 20 + Math.floor(Math.random() * 26);
+        ctx.fillStyle = `rgb(${v},${v + 2},${v + 6})`;
+        ctx.fillRect(x, y, 2, 2);
+      }
+
+      // Лёгкая разметка
+      ctx.strokeStyle = 'rgba(235, 240, 250, 0.14)';
+      ctx.lineWidth = 4;
+      ctx.setLineDash([24, 24]);
+      ctx.beginPath();
+      ctx.moveTo(256, 0);
+      ctx.lineTo(256, 512);
+      ctx.stroke();
+
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(42, 42);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    const roadMat = new THREE.MeshStandardMaterial({
+      map: createAsphaltTexture(),
+      roughness: 0.36, // «влажный» вечерний асфальт с бликами
+      metalness: 0.14
+    });
+
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(520, 520), roadMat);
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    // Дрифт-зоны / конусы для связок поворотов
+    const coneGeo = new THREE.ConeGeometry(0.36, 0.95, 16);
+    const coneOrangeMat = new THREE.MeshStandardMaterial({ color: 0xff5a1f, roughness: 0.4 });
+    const coneWhiteMat = new THREE.MeshStandardMaterial({ color: 0xf2f5fa, roughness: 0.4 });
+    const coneBaseGeo = new THREE.BoxGeometry(0.85, 0.08, 0.85);
+    const coneBaseMat = new THREE.MeshStandardMaterial({ color: 0x111318, roughness: 0.7 });
+
+    const obstacles = []; // { x, z, r }
+    function addCone(x, z, alt = false) {
+      const g = new THREE.Group();
+      const base = new THREE.Mesh(coneBaseGeo, coneBaseMat);
+      base.position.y = 0.04;
+      base.castShadow = true;
+      base.receiveShadow = true;
+      const body = new THREE.Mesh(coneGeo, alt ? coneWhiteMat : coneOrangeMat);
+      body.position.y = 0.52;
+      body.castShadow = true;
+      g.add(base, body);
+      g.position.set(x, 0, z);
+      scene.add(g);
+      obstacles.push({ x, z, r: 0.55 });
+    }
+
+    // Расставляем дуги для дрифта
+    const layoutPoints = [
+      [0, -35], [16, -42], [30, -32], [36, -14], [28, 6], [10, 14],
+      [-12, 18], [-32, 10], [-42, -10], [-36, -32], [-18, -42],
+      [55, 25], [68, 45], [52, 68], [22, 72], [-10, 62], [-35, 52]
+    ];
+    layoutPoints.forEach(([px, pz], idx) => {
+      addCone(px, pz, idx % 2 === 1);
+      addCone(px + 5.5, pz + 4.5, idx % 2 === 0);
+    });
+
+    // Фонарные столбы с тёплым светом для атмосферы сумерек
+    const poleGeo = new THREE.CylinderGeometry(0.12, 0.18, 9, 8);
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0x222733, metalness: 0.7, roughness: 0.35 });
+    const lampMat = new THREE.MeshBasicMaterial({ color: 0xffc888 });
+    const lampSpots = [
+      [-28, -28, 0xffb870],
+      [28, -24, 0xffb870],
+      [34, 34, 0x88b4ff],
+      [-32, 36, 0xffb870]
+    ];
+    lampSpots.forEach(([lx, lz, col]) => {
+      const pole = new THREE.Mesh(poleGeo, poleMat);
+      pole.position.set(lx, 4.5, lz);
+      pole.castShadow = true;
+      scene.add(pole);
+
+      const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.35, 10, 10), lampMat);
+      bulb.position.set(lx, 9.1, lz);
+      scene.add(bulb);
+
+      const pt = new THREE.PointLight(col, 45, 42, 1.6);
+      pt.position.set(lx, 8.6, lz);
+      scene.add(pt);
+    });
+
+    // --- 3. 3D-МОДЕЛЬ BMW M5 G90 ---
+    const carGroup = new THREE.Group();
+    scene.add(carGroup);
+
+    const bodyPaintMat = new THREE.MeshPhysicalMaterial({
+      color: 0x141821, // глубокий тёмно-графитовый металлик
+      metalness: 0.78,
+      roughness: 0.2,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.08
+    });
+    const trimBlackMat = new THREE.MeshStandardMaterial({
+      color: 0x0b0d12,
+      metalness: 0.35,
+      roughness: 0.45
+    });
+    const glassMat = new THREE.MeshPhysicalMaterial({
+      color: 0x090d16,
+      metalness: 0.1,
+      roughness: 0.06,
+      transmission: 0.25,
+      transparent: true,
+      opacity: 0.88
+    });
+    const kidneyGlowMat = new THREE.MeshBasicMaterial({ color: 0xffedd2 });
+    const headlightMat = new THREE.MeshBasicMaterial({ color: 0xdbeaff });
+    const taillightMat = new THREE.MeshBasicMaterial({ color: 0x991111 });
+    const brakeLightMat = new THREE.MeshBasicMaterial({ color: 0xff1e1e });
+    const exhaustMat = new THREE.MeshStandardMaterial({ color: 0x2a2e38, metalness: 0.9, roughness: 0.25 });
+
+    // Нижняя широкая платформа / пороги (характерный мускулистый силуэт G90)
+    const lowerBody = new THREE.Mesh(new THREE.BoxGeometry(2.04, 0.46, 4.95), bodyPaintMat);
+    lowerBody.position.set(0, 0.56, 0);
+    lowerBody.castShadow = true;
+    lowerBody.receiveShadow = true;
+    carGroup.add(lowerBody);
+
+    // Передний сплиттер и агрессивные воздухозаборники
+    const splitter = new THREE.Mesh(new THREE.BoxGeometry(2.08, 0.07, 0.55), trimBlackMat);
+    splitter.position.set(0, 0.34, 2.35);
+    splitter.castShadow = true;
+    carGroup.add(splitter);
+
+    // Капот с лёгким наклоном вперёд
+    const hood = new THREE.Mesh(new THREE.BoxGeometry(1.94, 0.16, 1.48), bodyPaintMat);
+    hood.position.set(0, 0.81, 1.56);
+    hood.rotation.x = 0.045;
+    hood.castShadow = true;
+    carGroup.add(hood);
+
+    // Кабина и крыша седана
+    const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.68, 0.54, 2.15), bodyPaintMat);
+    cabin.position.set(0, 1.12, -0.22);
+    cabin.castShadow = true;
+    carGroup.add(cabin);
+
+    // Остекление (боковые и заднее/лобовое визуальные блоки)
+    const sideGlass = new THREE.Mesh(new THREE.BoxGeometry(1.71, 0.38, 1.85), glassMat);
+    sideGlass.position.set(0, 1.1, -0.22);
+    carGroup.add(sideGlass);
+
+    // Задняя крышка багажника + аккуратный спойлер-лип M5
+    const trunk = new THREE.Mesh(new THREE.BoxGeometry(1.92, 0.14, 0.95), bodyPaintMat);
+    trunk.position.set(0, 0.83, -1.85);
+    trunk.rotation.x = -0.04;
+    trunk.castShadow = true;
+    carGroup.add(trunk);
+
+    const spoiler = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.09, 0.22), trimBlackMat);
+    spoiler.position.set(0, 0.93, -2.24);
+    spoiler.castShadow = true;
+    carGroup.add(spoiler);
+
+    // Задний диффузор и 4 выхлопных патрубка
+    const diffuser = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.24, 0.32), trimBlackMat);
+    diffuser.position.set(0, 0.42, -2.36);
+    carGroup.add(diffuser);
+
+    const pipeGeo = new THREE.CylinderGeometry(0.065, 0.065, 0.24, 12);
+    pipeGeo.rotateX(Math.PI / 2);
+    [-0.76, -0.56, 0.56, 0.76].forEach((px) => {
+      const pipe = new THREE.Mesh(pipeGeo, exhaustMat);
+      pipe.position.set(px, 0.38, -2.44);
+      carGroup.add(pipe);
+    });
+
+    // Фирменные «ноздри» G90 с контурной подсветкой Iconic Glow
+    [-0.25, 0.25].forEach((kx) => {
+      const frame = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.26, 0.08), kidneyGlowMat);
+      frame.position.set(kx, 0.68, 2.48);
+      carGroup.add(frame);
+
+      const grille = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.19, 0.09), trimBlackMat);
+      grille.position.set(kx, 0.68, 2.485);
+      carGroup.add(grille);
+    });
+
+    // Передние фары
+    [-0.74, 0.74].forEach((hx) => {
+      const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.11, 0.08), headlightMat);
+      lamp.position.set(hx, 0.71, 2.46);
+      carGroup.add(lamp);
+    });
+
+    // Задние фонари (меняют яркость при торможении / ручнике / дрифте)
+    const tailMeshes = [];
+    [-0.68, 0.68].forEach((tx) => {
+      const t = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.12, 0.08), taillightMat);
+      t.position.set(tx, 0.76, -2.47);
+      carGroup.add(t);
+      tailMeshes.push(t);
+    });
+
+    // Колёса: передние в pivot-группах для поворота, все 4 вращаются
+    const wheelGeo = new THREE.CylinderGeometry(0.4, 0.4, 0.34, 24);
+    wheelGeo.rotateZ(Math.PI / 2);
+    const tireMat = new THREE.MeshStandardMaterial({ color: 0x121418, roughness: 0.78, metalness: 0.08 });
+    const rimGeo = new THREE.CylinderGeometry(0.26, 0.26, 0.35, 12);
+    rimGeo.rotateZ(Math.PI / 2);
+    const rimMat = new THREE.MeshStandardMaterial({ color: 0xc8d0dc, metalness: 0.88, roughness: 0.22 });
+
+    const frontSteerPivots = [];
+    const allSpinWheels = [];
+
+    function createWheel(x, z, isFront) {
+      const pivot = new THREE.Group();
+      pivot.position.set(x, 0.4, z);
+
+      const spinGroup = new THREE.Group();
+      const tire = new THREE.Mesh(wheelGeo, tireMat);
+      tire.castShadow = true;
+      const rim = new THREE.Mesh(rimGeo, rimMat);
+      spinGroup.add(tire, rim);
+
+      pivot.add(spinGroup);
+      carGroup.add(pivot);
+
+      allSpinWheels.push(spinGroup);
+      if (isFront) frontSteerPivots.push(pivot);
+    }
+
+    createWheel(-0.98, 1.48, true);
+    createWheel(0.98, 1.48, true);
+    createWheel(-1.02, -1.46, false);
+    createWheel(1.02, -1.46, false);
+
+    // --- 4. СЛЕДЫ ШИН И ДЫМ ДРИФТА (БЕЗ АЛЛОКАЦИЙ В ЦИКЛЕ) ---
+    const MAX_SKIDS = 600;
+    const skidGeo = new THREE.PlaneGeometry(0.32, 0.85);
+    skidGeo.rotateX(-Math.PI / 2);
+    const skidMat = new THREE.MeshBasicMaterial({
+      color: 0x050608,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false
+    });
+    const skidMesh = new THREE.InstancedMesh(skidGeo, skidMat, MAX_SKIDS);
+    skidMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    skidMesh.frustumCulled = false;
+    scene.add(skidMesh);
+
+    let skidIndex = 0;
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < MAX_SKIDS; i++) {
+      dummy.position.set(0, -100, 0);
+      dummy.updateMatrix();
+      skidMesh.setMatrixAt(i, dummy.matrix);
+    }
+
+    const MAX_SMOKE = 110;
+    const smokeGeo = new THREE.SphereGeometry(0.36, 8, 8);
+    const smokeMat = new THREE.MeshBasicMaterial({
+      color: 0xd9e0ec,
+      transparent: true,
+      opacity: 0.22,
+      depthWrite: false
+    });
+    const smokeInst = new THREE.InstancedMesh(smokeGeo, smokeMat, MAX_SMOKE);
+    smokeInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    smokeInst.frustumCulled = false;
+    scene.add(smokeInst);
+
+    const smokeParticles = Array.from({ length: MAX_SMOKE }, () => ({
+      active: false, x: 0, y: -50, z: 0, vx: 0, vy: 0, vz: 0, age: 0, maxAge: 0.7
+    }));
+    let smokeCursor = 0;
+
+    function spawnSmoke(x, z, vx, vz) {
+      const p = smokeParticles[smokeCursor];
+      smokeCursor = (smokeCursor + 1) % MAX_SMOKE;
+      p.active = true;
+      p.x = x + (Math.random() - 0.5) * 0.25;
+      p.y = 0.28;
+      p.z = z + (Math.random() - 0.5) * 0.25;
+      p.vx = vx * 0.2 + (Math.random() - 0.5) * 1.4;
+      p.vy = 0.9 + Math.random() * 1.1;
+      p.vz = vz * 0.2 + (Math.random() - 0.5) * 1.4;
+      p.age = 0;
+      p.maxAge = 0.55 + Math.random() * 0.35;
+    }
+
+    // --- 5. УПРАВЛЕНИЕ И ФИЗИКА ДРИФТА ---
+    const input = { forward: false, backward: false, left: false, right: false, handbrake: false };
+
+    window.addEventListener('keydown', (e) => {
+      switch (e.code) {
+        case 'KeyW': case 'ArrowUp': input.forward = true; break;
+        case 'KeyS': case 'ArrowDown': input.backward = true; break;
+        case 'KeyA': case 'ArrowLeft': input.left = true; break;
+        case 'KeyD': case 'ArrowRight': input.right = true; break;
+        case 'Space': input.handbrake = true; e.preventDefault(); break;
+        case 'KeyR': resetCar(); break;
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      switch (e.code) {
+        case 'KeyW': case 'ArrowUp': input.forward = false; break;
+        case 'KeyS': case 'ArrowDown': input.backward = false; break;
+        case 'KeyA': case 'ArrowLeft': input.left = false; break;
+        case 'KeyD': case 'ArrowRight': input.right = false; break;
+        case 'Space': input.handbrake = false; break;
+      }
+    });
+
+    function bindTouch(id, prop) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const set = (val, e) => {
+        e.preventDefault();
+        input[prop] = val;
+        el.classList.toggle('pressed', val);
+      };
+      el.addEventListener('pointerdown', (e) => set(true, e));
+      el.addEventListener('pointerup', (e) => set(false, e));
+      el.addEventListener('pointerleave', (e) => set(false, e));
+      el.addEventListener('pointercancel', (e) => set(false, e));
+    }
+    bindTouch('btn-left', 'left');
+    bindTouch('btn-right', 'right');
+    bindTouch('btn-brake', 'handbrake');
+    bindTouch('btn-gas', 'forward');
+
+    // Состояние авто
+    const car = {
+      x: 0,
+      z: 0,
+      yaw: 0,        // 0 = смотрит вдоль +Z
+      vx: 0,
+      vz: 0,
+      steerAngle: 0,
+      wheelSpin: 0
+    };
+
+    function resetCar() {
+      car.x = 0;
+      car.z = 0;
+      car.yaw = 0;
+      car.vx = 0;
+      car.vz = 0;
+      car.steerAngle = 0;
+      pendingDrift = 0;
+    }
+
+    // Дрифт-счётчик
+    let bestScore = Number(localStorage.getItem('m5_g90_drift_best') || 0);
+    let pendingDrift = 0;
+    let driftCooldown = 0;
+
+    const elCurrent = document.getElementById('drift-current');
+    const elMult = document.getElementById('drift-mult');
+    const elBest = document.getElementById('drift-best');
+    const elSpeed = document.getElementById('speed-kmh');
+    elBest.textContent = Math.floor(bestScore).toLocaleString('ru-RU');
+
+    function stepPhysics(dt) {
+      // Направление носа авто (+Z в локальных координатах)
+      const fwdX = Math.sin(car.yaw);
+      const fwdZ = Math.cos(car.yaw);
+      // Правый вектор
+      const rightX = Math.cos(car.yaw);
+      const rightZ = -Math.sin(car.yaw);
+
+      // Продольная и боковая скорости
+      let forwardSpeed = car.vx * fwdX + car.vz * fwdZ;
+      let lateralSpeed = car.vx * rightX + car.vz * rightZ;
+
+      const steerInput = (input.left ? 1 : 0) - (input.right ? 1 : 0);
+      const targetSteer = steerInput * 0.52;
+      car.steerAngle += (targetSteer - car.steerAngle) * Math.min(1, dt * 11);
+
+      // Тяга и торможение
+      const accel = 34;
+      const reverseAccel = 22;
+      if (input.forward) {
+        forwardSpeed += accel * dt;
+      } else if (input.backward) {
+        forwardSpeed -= (forwardSpeed > 1 ? 42 : reverseAccel) * dt;
+      }
+
+      // Ручник снижает боковое сцепление задней оси, помогая пустить в занос
+      const isHandbraking = input.handbrake;
+      if (isHandbraking) {
+        forwardSpeed *= Math.pow(0.45, dt);
+      }
+
+      // Ограничение максимальной скорости (~245 км/ч = ~68 м/с)
+      forwardSpeed = Math.max(-18, Math.min(68, forwardSpeed));
+
+      // Поворачиваемость зависит от скорости и знака движения
+      const speedFactor = Math.min(1, Math.abs(forwardSpeed) / 7);
+      const dirSign = forwardSpeed >= -0.2 ? 1 : -1;
+      const turnRate = (isHandbraking ? 3.35 : 2.35) * car.steerAngle * speedFactor * dirSign;
+      car.yaw += turnRate * dt;
+
+      // Боковое сцепление (grip): при дрифте или ручнике сцепление ниже -> плавный контролируемый угол
+      const absLat = Math.abs(lateralSpeed);
+      const driftingNow = Math.abs(forwardSpeed) > 6.5 && (absLat > 2.4 || (isHandbraking && absLat > 1.2 && Math.abs(car.steerAngle) > 0.1));
+
+      const grip = isHandbraking ? 1.55 : (driftingNow ? 2.45 : 6.2);
+      lateralSpeed *= Math.exp(-grip * dt);
+
+      // Лёгкое сопротивление воздуха и качения
+      const drag = Math.exp(-0.42 * dt);
+      forwardSpeed *= drag;
+
+      // Пересчитываем мировой вектор скорости
+      const nFwdX = Math.sin(car.yaw);
+      const nFwdZ = Math.cos(car.yaw);
+      const nRightX = Math.cos(car.yaw);
+      const nRightZ = -Math.sin(car.yaw);
+
+      car.vx = nFwdX * forwardSpeed + nRightX * lateralSpeed;
+      car.vz = nFwdZ * forwardSpeed + nRightZ * lateralSpeed;
+
+      car.x += car.vx * dt;
+      car.z += car.vz * dt;
+
+      // Границы площадки
+      const bound = 235;
+      if (Math.abs(car.x) > bound) {
+        car.x = Math.sign(car.x) * bound;
+        car.vx *= -0.35;
+      }
+      if (Math.abs(car.z) > bound) {
+        car.z = Math.sign(car.z) * bound;
+        car.vz *= -0.35;
+      }
+
+      // Коллизии с конусами (отбрасываем конус без багов)
+      for (let i = 0; i < obstacles.length; i++) {
+        const ob = obstacles[i];
+        const dx = ob.x - car.x;
+        const dz = ob.z - car.z;
+        const distSq = dx * dx + dz * dz;
+        const minDist = ob.r + 1.15;
+        if (distSq < minDist * minDist && distSq > 0.0001) {
+          const dist = Math.sqrt(distSq);
+          const nx = dx / dist;
+          const nz = dz / dist;
+          ob.x = car.x + nx * minDist;
+          ob.z = car.z + nz * minDist;
+          // Обновим визуальную позицию ближайшего конуса если нужно
+        }
+      }
+
+      // Вращение колёс
+      car.wheelSpin += (forwardSpeed * dt) / 0.4;
+
+      // Стоп-сигналы при торможении / ручнике / дрифте
+      const brakingVisual = input.backward || isHandbraking || driftingNow;
+      tailMeshes.forEach((m) => {
+        m.material = brakingVisual ? brakeLightMat : taillightMat;
+      });
+
+      // Следы шин и дым при дрифте
+      if (driftingNow) {
+        const angleFactor = Math.min(2.5, absLat / 4.5);
+        const speedScoreFactor = Math.min(2.0, Math.hypot(car.vx, car.vz) / 22);
+        pendingDrift += (140 * angleFactor * speedScoreFactor) * dt;
+        driftCooldown = 0.65;
+
+        // Задние колёса в мировых координатах
+        const rlX = car.x + (-1.02) * nRightX + (-1.46) * nFwdX;
+        const rlZ = car.z + (-1.02) * nRightZ + (-1.46) * nFwdZ;
+        const rrX = car.x + (1.02) * nRightX + (-1.46) * nFwdX;
+        const rrZ = car.z + (1.02) * nRightZ + (-1.46) * nFwdZ;
+
+        [[rlX, rlZ], [rrX, rrZ]].forEach(([wx, wz]) => {
+          dummy.position.set(wx, 0.02, wz);
+          dummy.rotation.set(0, car.yaw, 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          skidMesh.setMatrixAt(skidIndex, dummy.matrix);
+          skidIndex = (skidIndex + 1) % MAX_SKIDS;
+          skidMesh.instanceMatrix.needsUpdate = true;
+
+          if (Math.random() < 0.75) {
+            spawnSmoke(wx, wz, car.vx, car.vz);
+          }
+        });
+      } else if (pendingDrift > 0) {
+        driftCooldown -= dt;
+        if (driftCooldown <= 0) {
+          if (pendingDrift > bestScore) {
+            bestScore = Math.floor(pendingDrift);
+            localStorage.setItem('m5_g90_drift_best', String(bestScore));
+            elBest.textContent = bestScore.toLocaleString('ru-RU');
+          }
+          pendingDrift = 0;
+        }
+      }
+
+      // Обновление дыма
+      let smokeDirty = false;
+      for (let i = 0; i < MAX_SMOKE; i++) {
+        const p = smokeParticles[i];
+        if (!p.active) continue;
+        p.age += dt;
+        if (p.age >= p.maxAge) {
+          p.active = false;
+          dummy.position.set(0, -60, 0);
+          dummy.scale.set(0.001, 0.001, 0.001);
+          dummy.updateMatrix();
+          smokeInst.setMatrixAt(i, dummy.matrix);
+          smokeDirty = true;
+          continue;
+        }
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.z += p.vz * dt;
+        const t = p.age / p.maxAge;
+        const s = 0.6 + t * 2.4;
+        dummy.position.set(p.x, p.y, p.z);
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(s, s, s);
+        dummy.updateMatrix();
+        smokeInst.setMatrixAt(i, dummy.matrix);
+        smokeDirty = true;
+      }
+      if (smokeDirty) smokeInst.instanceMatrix.needsUpdate = true;
+
+      // Синхронизация 3D-модели авто
+      carGroup.position.set(car.x, 0, car.z);
+      carGroup.rotation.y = car.yaw;
+      // Лёгкий крен кузова в повороте и при разгоне/торможении
+      carGroup.rotation.z = -lateralSpeed * 0.012;
+      carGroup.rotation.x = -forwardSpeed * 0.0022;
+
+      frontSteerPivots.forEach((piv) => { piv.rotation.y = car.steerAngle; });
+      allSpinWheels.forEach((w) => { w.rotation.x = car.wheelSpin; });
+
+      // Камера следует за авто с плавным лагом и лёгким выносом по направлению движения
+      const speed = Math.hypot(car.vx, car.vz);
+      const camDist = 7.4 + Math.min(2.2, speed * 0.025);
+      const camHeight = 3.1 + Math.min(0.7, speed * 0.008);
+      const desiredCamX = car.x - nFwdX * camDist - car.vx * 0.14;
+      const desiredCamZ = car.z - nFwdZ * camDist - car.vz * 0.14;
+      const desiredCamY = camHeight;
+
+      camera.position.x += (desiredCamX - camera.position.x) * Math.min(1, dt * 8.5);
+      camera.position.y += (desiredCamY - camera.position.y) * Math.min(1, dt * 8.5);
+      camera.position.z += (desiredCamZ - camera.position.z) * Math.min(1, dt * 8.5);
+      camera.lookAt(car.x + nFwdX * 3.5, 1.05, car.z + nFwdZ * 3.5);
+
+      // Держим тень направленного света вокруг машины для высокой чёткости без лагов
+      dirLight.position.set(car.x + 55, 70, car.z + 40);
+      dirLight.target.position.set(car.x, 0, car.z);
+      dirLight.target.updateMatrixWorld();
+
+      // HUD
+      const kmh = Math.round(speed * 3.6);
+      elSpeed.textContent = String(kmh);
+      elCurrent.textContent = Math.floor(pendingDrift).toLocaleString('ru-RU');
+      elCurrent.classList.toggle('drift-active', driftingNow);
+      const mult = (1 + Math.min(4, pendingDrift / 800)).toFixed(1);
+      elMult.textContent = `x${mult}`;
+    }
+
+    // --- 6. ГЛАВНЫЙ ЦИКЛ С ФИКСИРОВАННЫМ ШАГОМ ---
+    let lastTime = performance.now();
+    let accumulator = 0;
+    const FIXED_DT = 1 / 60;
+
+    function animate(now) {
+      requestAnimationFrame(animate);
+
+      // Ограничиваем rawDt, чтобы при переключении вкладок не было скачка физики
+      const rawDt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000));
+      lastTime = now;
+      accumulator += rawDt;
+
+      while (accumulator >= FIXED_DT) {
+        stepPhysics(FIXED_DT);
+        accumulator -= FIXED_DT;
+      }
+
+      renderer.render(scene, camera);
+    }
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>
